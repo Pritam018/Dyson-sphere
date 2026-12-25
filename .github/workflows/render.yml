@@ -1,0 +1,125 @@
+name: Render Dyson sphere
+
+on:
+  workflow_dispatch:
+    inputs:
+      width: {description: "Frame width (16:9)", default: "1280"}
+      samples: {description: "Cycles samples", default: "32"}
+      parts: {description: "Parallel jobs (max 20 on a free account)", default: "20"}
+      resume_run_id: {description: "Run ID of an earlier run to resume (optional)", default: ""}
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  BLENDER_DIR: blender-5.3.1-linux-x64
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      parts: ${{ steps.m.outputs.parts }}
+    steps:
+      - id: m
+        env:
+          N: ${{ inputs.parts }}
+        run: echo "parts=$(python3 -c 'import json,os;print(json.dumps(list(range(int(os.environ["N"])))))')" >> "$GITHUB_OUTPUT"
+      - name: Download Blender once (with mirrors)
+        env:
+          BLENDER_URL: ${{ vars.BLENDER_URL }}
+        run: |
+          F=Blender5.3/blender-5.3.1-linux-x64.tar.xz
+          for url in "$BLENDER_URL" \
+                     "https://download.blender.org/release/$F" \
+                     "https://mirror.blender.org/release/$F" \
+                     "https://ftp.nluug.nl/pub/graphics/blender/release/$F" \
+                     "https://mirrors.ocf.berkeley.edu/blender/release/$F"; do
+            [ -z "$url" ] && continue
+            echo "Trying $url"
+            curl -fL --retry 3 -o blender.tar.xz "$url" || continue
+            echo "32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe  blender.tar.xz" | sha256sum -c && exit 0
+          done
+          echo "::error::No mirror worked. Set the repository variable BLENDER_URL to a reachable copy."
+          exit 1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blender-build
+          path: blender.tar.xz
+          compression-level: 0
+          retention-days: 1
+
+  render:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.prepare.outputs.parts) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: blender-build
+      - name: Install Blender
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6 libgl1 libegl1
+          tar -xf blender.tar.xz && rm blender.tar.xz
+      - name: Resume earlier frames
+        if: inputs.resume_run_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          pattern: frames-*
+          merge-multiple: true
+          path: frames
+          run-id: ${{ inputs.resume_run_id }}
+          github-token: ${{ github.token }}
+      - name: Render
+        env:
+          WIDTH: ${{ inputs.width }}
+          SAMPLES: ${{ inputs.samples }}
+          PARTS: ${{ inputs.parts }}
+          PART: ${{ matrix.part }}
+        run: |
+          B="$PWD/$BLENDER_DIR/blender"
+          [ -f dyson_sphere.blend ] || "$B" -b --factory-startup --python-exit-code 1 -P build_scene.py -- --out dyson_sphere.blend
+          "$B" -b --factory-startup dyson_sphere.blend --python-exit-code 1 -P render.py -- \
+            --out frames --width "$WIDTH" --samples "$SAMPLES" --part "$PART" --parts "$PARTS" --max-hours 5.3
+      - name: Keep only this job's frames
+        if: always()
+        env:
+          PARTS: ${{ inputs.parts }}
+          PART: ${{ matrix.part }}
+        run: |
+          mkdir -p out
+          for f in $(seq 1 480); do
+            n=$(printf 'frames/frame_%04d.png' "$f")
+            if [ $(( (f - 1) % PARTS )) -eq "$PART" ] && [ -f "$n" ]; then cp "$n" out/; fi
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: frames-${{ matrix.part }}
+          path: out/
+          compression-level: 0
+
+  video:
+    needs: render
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: frames-*
+          merge-multiple: true
+          path: frames
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          python3 encode.py --frames frames --out dyson_sphere.mp4
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dyson_sphere_video
+          path: dyson_sphere.mp4
+          
